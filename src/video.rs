@@ -986,6 +986,9 @@ fn run(
     publish(shared, &o);
 
     let mut had_frames = false;
+    // At most one driver sample may be waiting for a present. Keep reading
+    // into owned memory if the presenter is delayed or the window stalls.
+    let loan = Arc::new(());
     let mut frames = 0u64;
     let mut last_at: Option<Instant> = None;
     c.detected.store(range.full.map_or(0, |f| if f { 2 } else { 1 }), Ordering::Relaxed);
@@ -1051,12 +1054,19 @@ fn run(
         let hdr = shared.hdr.load(Ordering::Relaxed);
         if shared.gpu.ready.load(Ordering::Acquire) {
             let decode = if hdr { o.fmt.gpu_hdr } else { o.fmt.gpu_sdr };
-            let data = raw_frame(&sample, &o.fmt, presenter.buffer())?;
             let (w, h) = (o.fmt.width as u32, o.fmt.height as u32);
+            let direct = Arc::strong_count(&loan) == 1;
+            let sample = NativeSample { sample, _loan: loan.clone() };
+            let (data, native) = if direct {
+                (Vec::new(), Some(sample))
+            } else {
+                let pixels = sample.lock()?;
+                (pixels.pack(w, h, decode.layout, presenter.buffer())?, None)
+            };
             let spent = t0.elapsed();
             counted(shared, spent);
             let (seq, copy_us, fps) = (next_seq(), spent.as_micros() as u32, o.mode.fps as f32);
-            presenter.push(RawFrame { data, w, h, decode, at: t0, seq, copy_us, fps });
+            presenter.push(RawFrame { data, native, w, h, decode, at: t0, seq, copy_us, fps });
         } else {
             let display_w = shared.display_w.load(Ordering::Relaxed) as usize;
             let image = convert_sample(&sample, &o.fmt, hdr, display_w)?;
@@ -1079,21 +1089,65 @@ fn counted(shared: &VideoShared, spent: Duration) {
     shared.convert_ns.fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
 }
 
-/// Copies a sample's pixels out packed for the GPU: NV12 as Y rows then UV rows, YUY2 rows,
-/// or BGRA rows top-down.
-/// `out` is an empty buffer to fill (one used before has room already).
-fn raw_frame(sample: &IMFSample, fmt: &Format, mut out: Vec<u8>) -> Result<Vec<u8>> {
-    let buffer = unsafe {
-        if sample.GetBufferCount()? == 1 {
-            sample.GetBufferByIndex(0)?
-        } else {
-            sample.ConvertToContiguousBuffer()?
-        }
+/// Transfer the sample itself, never a locked pointer. Lock and unlock on the same thread.
+pub(crate) struct NativeSample {
+    sample: IMFSample,
+    _loan: Arc<()>,
+}
+
+// SAFETY: like Sampled, the sample is free-threaded and both threads are in the MTA.
+unsafe impl Send for NativeSample {}
+
+impl NativeSample {
+    pub(crate) fn lock(&self) -> Result<Locked> {
+        let buffer = unsafe {
+            if self.sample.GetBufferCount()? == 1 {
+                self.sample.GetBufferByIndex(0)?
+            } else {
+                self.sample.ConvertToContiguousBuffer()?
+            }
+        };
+        Locked::new(buffer)
+    }
+}
+
+/// Only borrow tightly packed, top-down rows. The NV12 chroma plane can follow
+/// extra luma rows even when the byte pitch matches.
+fn packed_len(layout: Layout, w: usize, h: usize, pitch: isize, available: usize) -> Option<usize> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let n = match layout {
+        Layout::Nv12 if (pitch == 0 || pitch == w as isize) && available / w * 2 / 3 == h => w * (h + h / 2),
+        Layout::Yuy2 if pitch == 0 || pitch == (w * 2) as isize => w * h * 2,
+        Layout::Rgb32 if pitch == (w * 4) as isize => w * h * 4,
+        _ => return None,
     };
-    let locked = Locked::new(buffer)?;
-    let (w, h) = (fmt.width, fmt.height);
+    (n <= available).then_some(n)
+}
+
+impl Locked {
+    pub(crate) fn packed(&self, w: u32, h: u32, layout: Layout) -> Option<&[u8]> {
+        let off = (self.scan0 as usize).checked_sub(self.base as usize)?;
+        let bytes = self.bytes().get(off..)?;
+        let n = packed_len(layout, w as usize, h as usize, self.pitch, bytes.len())?;
+        Some(&bytes[..n])
+    }
+
+    pub(crate) fn pack(&self, w: u32, h: u32, layout: Layout, mut out: Vec<u8>) -> Result<Vec<u8>> {
+        out.clear();
+        if let Some(bytes) = self.packed(w, h, layout) {
+            out.extend_from_slice(bytes);
+            return Ok(out);
+        }
+        pack_rows(self, w as usize, h as usize, layout, out)
+    }
+}
+
+/// Copy padded rows, or bottom-up BGRA, to the packed layout the GPU expects.
+fn pack_rows(locked: &Locked, w: usize, h: usize, layout: Layout, mut out: Vec<u8>) -> Result<Vec<u8>> {
     let bytes = locked.bytes();
-    match fmt.layout {
+    match layout {
         Layout::Nv12 => {
             let pitch = if locked.pitch > 0 { locked.pitch as usize } else { w };
             let y_off = locked.scan0 as usize - locked.base as usize;
@@ -1214,7 +1268,8 @@ fn test_pattern(shared: &VideoShared, presenter: &Presenter, rates: (u32, u32, b
         if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
         }
-        buf.copy_from_slice(&base);
+        buf.clear();
+        buf.extend_from_slice(&base);
         *shared.last_picture.lock().unwrap() = Some(Instant::now());
         // A white bar moving one bar-width per picture, so dropped frames show as jumps.
         let bar = 64;
@@ -1234,11 +1289,14 @@ fn test_pattern(shared: &VideoShared, presenter: &Presenter, rates: (u32, u32, b
                 white_nits: HDR_WHITE_NITS as f32,
             };
             let mut data = presenter.buffer();
-            data.extend_from_slice(&buf);
+            // Like a packed native sample, the pattern can go straight to upload.
+            std::mem::swap(&mut buf, &mut data);
             let spent = t0.elapsed();
             counted(shared, spent);
             let (seq, copy_us) = (next_seq(), spent.as_micros() as u32);
-            presenter.push(RawFrame { data, w: W as u32, h: H as u32, decode, at: t0, seq, copy_us, fps: fps as f32 });
+            presenter.push(RawFrame {
+                data, native: None, w: W as u32, h: H as u32, decode, at: t0, seq, copy_us, fps: fps as f32,
+            });
             continue;
         }
         let mut out = vec![0u8; W * H * 4];
@@ -1266,7 +1324,7 @@ impl Drop for Shutdown {
 }
 
 /// A locked view of a sample's pixels; unlocks on drop.
-struct Locked {
+pub(crate) struct Locked {
     buffer: IMFMediaBuffer,
     two_d: Option<IMF2DBuffer>,
     /// Pointer to the first row.
@@ -1523,6 +1581,51 @@ pub fn snapshot(opts: &VideoOptions, dir: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_upload_requires_complete_top_down_planes() {
+        assert_eq!(packed_len(Layout::Nv12, 1920, 1080, 1920, 1920 * 1620), Some(1920 * 1620));
+        assert_eq!(packed_len(Layout::Nv12, 1920, 1080, 0, 1920 * 1632), None, "padded luma height");
+        assert_eq!(packed_len(Layout::Nv12, 1920, 1080, 2048, 2048 * 1620), None, "padded rows");
+        assert_eq!(packed_len(Layout::Yuy2, 640, 480, 0, 1280 * 480), Some(1280 * 480));
+        assert_eq!(packed_len(Layout::Yuy2, 640, 480, 1280, 1280 * 480 - 1), None);
+        assert_eq!(packed_len(Layout::Rgb32, 640, 480, 2560, 2560 * 480), Some(2560 * 480));
+        for pitch in [-2560, 0] {
+            assert_eq!(packed_len(Layout::Rgb32, 640, 480, pitch, 2560 * 480), None);
+        }
+    }
+
+    #[test]
+    fn native_sample_can_be_read_on_the_presenter_thread() -> Result<()> {
+        use windows::Win32::System::Com::CoUninitialize;
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
+            let sample = MFCreateSample()?;
+            let buffer = MFCreateMemoryBuffer(48)?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Lock(&mut ptr, None, None)?;
+            std::ptr::write_bytes(ptr, 91, 48);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(48)?;
+            sample.AddBuffer(&buffer)?;
+            drop(buffer);
+            let native = NativeSample { sample, _loan: Arc::new(()) };
+            std::thread::spawn(move || -> Result<()> {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                let pixels = native.lock()?;
+                assert_eq!(pixels.packed(8, 4, Layout::Nv12), Some(&[91; 48][..]));
+                assert_eq!(pixels.pack(8, 4, Layout::Nv12, vec![0; 64])?, [91; 48]);
+                drop(pixels);
+                drop(native);
+                CoUninitialize();
+                Ok(())
+            }).join().unwrap()?;
+            MFShutdown()?;
+            CoUninitialize();
+        }
+        Ok(())
+    }
 
     #[test]
     fn flat_frames_are_not_a_picture() {

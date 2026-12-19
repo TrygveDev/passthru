@@ -670,9 +670,8 @@ pub struct Frames {
     planes: Vec<(u32, u32)>,
     patches: Vec<(u32, u32)>,
     fg: Option<Gen>,
-    /// Generated frames, used round-robin: a pair's frames are all made when it starts, and
-    /// some may still be waiting their turn when the next pair starts. Made as they're first
-    /// needed (`ensure_outs`), up to `OUTS`.
+    /// Generated frames, allocated on demand up to `OUTS`. The presenter reuses a
+    /// texture once the frame is no longer displayed or queued for presentation.
     pub outs: Vec<Tex>,
 }
 
@@ -971,12 +970,12 @@ impl Frames {
             fl: [flags, layout, c_range, 0],
             ..Default::default()
         };
-        let srvs: Vec<(u32, &Tex)> = match self.layout {
-            Layout::Nv12 => vec![(0, &self.input[0]), (1, &self.input[1])],
-            _ => vec![(2, &self.input[0])],
+        let srvs: &[(u32, &Tex)] = match self.layout {
+            Layout::Nv12 => &[(0, &self.input[0]), (1, &self.input[1])],
+            _ => &[(2, &self.input[0])],
         };
         let s = &self.slots[slot];
-        gpu.run(&gpu.k.decode, &p, &srvs, &[(0, &s.frame)], (groups(self.w, 8), groups(self.h, 8)));
+        gpu.run(&gpu.k.decode, &p, srvs, &[(0, &s.frame)], (groups(self.w, 8), groups(self.h, 8)));
         if !pyramid {
             return;
         }
@@ -1182,6 +1181,7 @@ impl Frames {
     /// Generates the frame at time `t` between slots `a` and `b` into generated frame `out`.
     pub fn interpolate(&self, gpu: &Gpu, a: usize, b: usize, t: f32, out: usize, quality: Quality) {
         let fg = self.fg();
+        debug_assert!(t > 0.0 && t < 1.0);
         for k in &fg.keys {
             unsafe { gpu.ctx.ClearUnorderedAccessViewUint(k.uav.as_ref().expect("uav"), &[u32::MAX; 4]) };
         }

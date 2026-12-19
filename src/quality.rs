@@ -64,8 +64,8 @@ const FIRST_EXTRA: f64 = 0.0005;
 /// The share of the motion's time that filling what leaves the picture and finding overlays
 /// take (13% at 4K, the more the faster things move).
 const EDGES: f64 = 0.13;
-/// The most that may come out of a present's slack: it goes out 0.3 into a refresh, so it has
-/// 2.9 ms until the vblank at 240 Hz, more on slower displays, and 2 ms of margin before that.
+/// Upper bound on the edge work allowed to overlap an earlier frame's draw
+/// when deciding whether to defer capture.
 const MOST_SLACK: f64 = 0.0007;
 /// Room this long before going up.
 const PATIENCE: Duration = Duration::from_secs(1);

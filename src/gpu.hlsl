@@ -277,17 +277,18 @@ float2 gradx(int2 p) {
 // then every thread adds the 8 rows. Two sets of buffers alternate, so a call can start while
 // slow threads are still reading the previous call's rows (the barriers of the call in between
 // guarantee they're done with the one before).
-groupshared float4 gRed[128];
+// Pad each row so the eight row sums don't all read the same memory bank.
+groupshared float4 gRed[144];
 groupshared float4 gRow[16];
 
 float4 group_sum(uint gi, float4 v, inout uint buf) {
-    uint base = buf * 64;
+    uint base = buf * 72;
     uint rows = buf * 8;
-    gRed[base + gi] = v;
+    gRed[base + gi + gi / 8] = v;
     GroupMemoryBarrierWithGroupSync();
     if (gi < 8) {
         float4 s = 0.0;
-        [unroll] for (uint k = 0; k < 8; k++) s += gRed[base + gi * 8 + k];
+        [unroll] for (uint k = 0; k < 8; k++) s += gRed[base + gi * 9 + k];
         gRow[rows + gi] = s;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -404,6 +405,12 @@ void flow_patch(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : S
             }
         }
     }
+    // Propagation only chooses among vectors that were already refined.
+    // Skip the two group reductions and the per-patch statistics here.
+    if (fl.z == 0 && !(fl.x & F_COUNT)) {
+        if (gi == 0) Out4[pi] = float4(v0, 0.0, 0.0);
+        return;
+    }
     float4 hs = group_sum(gi, float4(g.x * g.x, g.x * g.y, g.y * g.y, 0.0), buf);
     float2 sg = group_sum(gi, float4(g, 0.0, 0.0), buf).xy;
     float h11 = hs.x + LK_REG;
@@ -419,6 +426,11 @@ void flow_patch(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : S
     }
     // Ran off: keep the start.
     if (any(abs(v - v0) > 8.0) || any(isnan(v))) v = v0;
+    // Only the finest A-to-B pass needs the cost and detail for cut detection.
+    if (!(fl.x & F_COUNT)) {
+        if (gi == 0) Out4[pi] = float4(v, 0.0, 0.0);
+        return;
+    }
     float d = sy(pc + v) - tx;
     float2 mean = group_sum(gi, float4(d, tx, 0.0, 0.0), buf).xy / 64.0;
     float2 dev = group_sum(gi, float4(abs(d - mean.x), abs(tx - mean.y), 0.0, 0.0), buf).xy / 64.0;
@@ -426,7 +438,7 @@ void flow_patch(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : S
         float cost = dev.x;
         float detail = dev.y;
         Out4[pi] = float4(v, cost, detail);
-        if ((fl.x & F_COUNT) && detail >= 3.0) {
+        if (detail >= 3.0) {
             uint old;
             InterlockedAdd(Counts[int2(1, 0)], 1, old);
             if (cost > 0.5 * detail) InterlockedAdd(Counts[int2(0, 0)], 1, old);
@@ -869,7 +881,7 @@ void flow_final(uint3 id : SV_DispatchThreadID) {
     // included: a thin band of them beside a moving edge barely moves the average, while an
     // area where nothing matches (a fade, something appearing, a blur of fast motion) does.
     float2 acc = 0.0;
-    [loop] for (int k2 = 0; k2 < 36; k2++) {
+    [unroll] for (int k2 = 0; k2 < 36; k2++) {
         float2 q = float2(x) + 0.5 + float2(k2 % 6 - 2.5, k2 / 6 - 2.5) * 2.0;
         acc += InfoIn.SampleLevel(Lin, q / float2(sz.xy), 0).yz;
     }
@@ -879,7 +891,7 @@ void flow_final(uint3 id : SV_DispatchThreadID) {
     u = max(u, saturate((smc / max(s0, 1e-3) - RATIO_START) / RATIO_RAMP) * saturate((smc - UNEXPLAINED) / 2.0));
     float hidden = 0.0;
     float leaving = 0.0;
-    [loop] for (int k3 = 0; k3 < 49; k3++) {
+    [unroll] for (int k3 = 0; k3 < 49; k3++) {
         int2 n = clamp(x + int2(k3 % 7 - 3, k3 / 7 - 3) * HIDDEN_STEP, int2(0, 0), m);
         float en = InfoIn.Load(int3(n, 0)).x;
         hidden += en > OCCLUDED ? 1.0 : 0.0;
@@ -955,6 +967,17 @@ void project(uint3 id : SV_DispatchThreadID) {
     }
 }
 
+// Decode a projected source up to 34 times per pixel at High. The 23-bit
+// index is exact in float. Correct the reciprocal estimate at row boundaries
+// in integer arithmetic, avoiding variable integer division in the inner loop.
+float2 source_pixel(uint index) {
+    uint w = (uint)sz.x;
+    uint row = (uint)((float)index * (1.0 / (float)w));
+    row -= row * w > index ? 1u : 0u;
+    row += (row + 1) * w <= index ? 1u : 0u;
+    return float2(index - row * w, row);
+}
+
 // One side at output pixel p: how much of the 3x3 around it was reached (0..1), and the vector
 // (A -> B convention) and unreliability of what landed on p (or the best neighbour).
 float side(int2 p, bool fromA, out float2 v, out float u) {
@@ -975,7 +998,7 @@ float side(int2 p, bool fromA, out float2 v, out float u) {
     u = 0.0;
     if (best == EMPTY) return 0.0;
     uint idx = best & ((1u << INDEX_BITS) - 1);
-    float2 xc = float2(idx % (uint)sz.x, idx / (uint)sz.x) + 0.5;
+    float2 xc = source_pixel(idx) + 0.5;
     float4 f = fromA ? FinA.SampleLevel(Lin, xc / float2(sz.xy), 0) : FinB.SampleLevel(Lin, xc / float2(sz.xy), 0);
     v = fromA ? f.xy * misc.y : -f.xy * misc.y;
     u = f.w;
@@ -995,10 +1018,9 @@ static const int2 AROUND[8] = {
 float3 clean(int2 p, bool fromA, float t, float3 own, inout float u, uint rings) {
     float2 size = float2(sz.xy);
     float2 c = float2(p) + 0.5;
-    uint w = (uint)sz.x;
     uint key0 = fromA ? KeyA.Load(int3(p, 0)) : KeyB.Load(int3(p, 0));
     uint at0 = key0 & ((1u << INDEX_BITS) - 1);
-    float2 off0 = key0 == EMPTY ? 1e6 : float2(at0 % w, at0 / w) - float2(p);
+    float2 off0 = key0 == EMPTY ? 1e6 : source_pixel(at0) - float2(p);
     float3 sum = own * 2.0;
     float usum = u;
     float seen = 0.0;
@@ -1012,7 +1034,7 @@ float3 clean(int2 p, bool fromA, float t, float3 own, inout float u, uint rings)
         [branch] if (key != EMPTY) {
             seen += 1.0;
             uint at = key & ((1u << INDEX_BITS) - 1);
-            float2 src = float2(at % w, at / w);
+            float2 src = source_pixel(at);
             float2 diff = abs(src - float2(q) - off0);
             [branch] if (diff.x + diff.y > CLEAN_APART) {
                 apart += 1.0;
@@ -1128,6 +1150,17 @@ void compose_at(int2 p, uint rings) {
     busy *= 255.0 / 24.0;
     float keep = (visa > 0.5 && visb > 0.5) ? saturate((dm - d0 - 1.0) / (0.5 * d0 + 3.0)) : saturate(1.0 - d0 / 2.0);
     keep *= saturate(busy / 8.0 - 0.25);
+    // A flat HUD fill has no edges in this patch. Only protect it when the
+    // camera is moving, so a sprite can still cross a solid background.
+    if ((float)CountsIn.Load(int3(10, 0, 0)) >= HELD_MOVING * plane)
+        keep = max(keep, saturate(1.0 - d0 * 0.5) * saturate(1.0 - busy * 0.25));
+    // Avoid breaking up a matching moving contour just because the wider
+    // motion window spans a newly revealed surface.
+    float aligned = saturate((d0 - dm - 2.0) / (0.5 * d0 + 1.0)) * saturate(1.0 - dm / 28.0);
+    // Where one side alone covers the neighbourhood, blending in the static
+    // pair would put pieces of the hidden object back over the exposed surface.
+    float revealed = abs(visa - visb) * 0.75;
+    u *= 1.0 - max(aligned * min(visa, visb), revealed);
     u = max(u, max(keep, ui));
     float3 still = lerp(FA.Load(int3(p, 0)).rgb, FB.Load(int3(p, 0)).rgb, t);
     OutInterp[p] = float4(lerp(moved, still, u), 1.0);

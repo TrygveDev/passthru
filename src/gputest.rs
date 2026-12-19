@@ -928,6 +928,62 @@ mod menu_tests {
     }
 
     #[test]
+    fn moving_foreground_stays_together_against_a_pan() {
+        let Ok(gpu) = Gpu::new() else { return };
+        // A bright textured panel moves right against a leftward pan.
+        // Inspect both contours, including the strip it just uncovered.
+        let picture = |step: usize| {
+            let mut pixels = scene(step * 24);
+            for v in &mut pixels[..W * H] {
+                *v /= 2;
+            }
+            for y in 240..840 {
+                for x in 600..1000 {
+                    pixels[y * W + x + 16 * step] = 160 + ((x / 13 + y / 19) % 2) as u8 * 64;
+                }
+            }
+            pixels
+        };
+        let (a, b) = (picture(0), picture(2));
+        for level in crate::quality::Quality::ALL {
+            let want = picture(1);
+            let out = made(&gpu, &a, &b, level).unwrap();
+            let mut broken = [0; 2];
+            for (i, edge) in [600, 1000].into_iter().enumerate() {
+                let x = edge + 16;
+                for y in 260..820 {
+                    for j in y * W + x - 40..y * W + x + 40 {
+                        if (out[j] > 134.0) != (want[j] > 134) {
+                            broken[i] += 1;
+                        }
+                    }
+                }
+            }
+            assert!(broken[0] + broken[1] < 560, "wrong side of contour at {level:?}: {broken:?}");
+        }
+    }
+
+    #[test]
+    fn a_flat_hud_fill_stays_whole_during_a_fast_pan() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let picture = |dx| {
+            let mut pixels = pan(dx, dx / 3);
+            for y in 25..43 {
+                pixels[y * W + 50..y * W + 260].fill(215);
+            }
+            pixels
+        };
+        // The first pair has no overlay history yet.
+        let (a, b) = (picture(0), picture(96));
+        for level in crate::quality::Quality::ALL {
+            let out = made(&gpu, &a, &b, level).unwrap();
+            for y in 26..42 {
+                assert!(out[y * W + 51..y * W + 259].iter().all(|v| (v - 215.0).abs() <= 2.0), "{level:?}");
+            }
+        }
+    }
+
+    #[test]
     fn what_leaves_the_picture_moves_with_the_rest() {
         let Ok(gpu) = Gpu::new() else { return };
         // A pan, both ways: a band at each side is in one picture only.

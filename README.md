@@ -19,13 +19,19 @@ app the first time (the exe isn't code-signed): *More info › Run anyway*.
 
 ## Features
 
-- **Low latency**: frames go straight from the card to a GPU swap chain (about 1–2 ms from
-  arrival to present with frame generation off). With it on, frames go out on an even grid that
-  follows the card's uneven timing without passing it on. Sound is passed on as it arrives, with
+- **Low latency**: all playback modes can upload tightly packed frames straight from the
+  capture buffer. Direct playback presents each real picture as soon as
+  it's decoded. Sound is passed on as it arrives, with
   just enough buffered for the card's and the PC's timing.
 - **Frame generation** ("SMOOTH"): a 30 fps game shown at 60, 120 or 240 fps. Repeated card
-  frames are detected, so the game's real frame rate is used, and in-between frames are made
-  with bidirectional optical flow on the GPU (D3D11 compute shaders). Any vendor's GPU works.
+  frames are detected, so the game's real frame rate is used. Passthru
+  interpolates between two real pictures. This keeps fast-moving outlines together
+  and lets the renderer use newly visible detail from the second picture.
+  It uses bidirectional optical flow
+  on the GPU (D3D11 compute shaders). Any vendor's GPU works.
+  On displays such as 144 Hz or 165 Hz, Passthru spreads the extra refreshes across frames
+  and adjusts the amount of motion in each generated frame to match its time on screen.
+  It reuses output textures as frames are shown to keep GPU memory use down at 4K.
   A menu highlight jumping to another row isn't smoothed: where the text under it inverts,
   the new picture shows at once (or cross-fades, if the rest of the picture moves).
   A HUD (minimap, bars, subtitles) over a moving camera is found by its hard edges staying put
@@ -91,10 +97,13 @@ the last run is next to it in `log.txt` (the run before in `log.prev.txt`).
 
 ## Tips for the lowest delay
 
+- For the lowest latency, set smoothing to **Off**. The `--stats` arrival-to-present number
+  measures work inside Passthru. The capture card, Windows compositor and screen add their own
+  delay. The FPS counter estimates when the frame reaches the display using its refresh timing.
 - A higher capture frame rate beats frame generation for input delay. If your console and card
   support 120 Hz (for example 1440p120 or 1080p120), use it and pick that mode in the menu.
-- Frame generation has to wait for the next real frame, so it adds about one game frame of delay
-  (about 17 ms at 30 → 60, 25 ms at 30 → 120, 8 ms at 60 → 120). Turn it off for competitive play.
+- Interpolation evens out capture jitter and adds about 17 ms at 30 → 60, 25 ms at 30 → 120
+  or 8 ms at 60 → 120, plus processing and display timing.
 
 ## Build
 
